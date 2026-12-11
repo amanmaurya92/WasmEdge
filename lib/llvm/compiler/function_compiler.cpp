@@ -1734,6 +1734,38 @@ void FunctionCompiler::compileReturnCallOp(
         Builder.createCall(LLVM::FunctionCallee(FTy, FPtr), SlowArgsVec));
 
     Builder.positionAtEnd(IsNullBB);
+    const size_t ArgSize = ParamTypes.size();
+    auto RTy = FTy.getReturnType();
+    const size_t RetSize = RTy.isVoidTy() ? 0 : FuncType.getReturnTypes().size();
+    LLVM::Value TmpArgs = getTmpValues(ArgSize + RetSize);
+    LLVM::Value Rets = Builder.createConstInBoundsGEP1_64(
+        Context.Int8Ty, TmpArgs, ArgSize * LLVM::kValSize);
+    Builder.createArrayPtrStore(Span<LLVM::Value>(Args.begin() + 2, ArgSize),
+                                TmpArgs, Context.Int8Ty, LLVM::kValSize);
+    Builder.createCall(
+        Context.getIntrinsic(
+            Builder, Executable::Intrinsics::kReturnCall,
+            LLVM::Type::getFunctionType(
+                Context.VoidTy,
+                {Context.Int8PtrTy, Context.Int32Ty, Context.Int8PtrTy,
+                 Context.Int8PtrTy},
+                false)),
+        {Context.getModuleInst(Builder, ModCtx), LLContext.getInt32(FuncIndex),
+         TmpArgs, Rets});
+    if (RetSize == 0) {
+      endTmpValues();
+      Builder.createRetVoid();
+    } else if (RetSize == 1) {
+      auto CallRet = Builder.createValuePtrLoad(RTy, Rets, Context.Int8Ty);
+      endTmpValues();
+      Builder.createRet(CallRet);
+    } else {
+      auto CallRet = Builder.createArrayPtrLoad(RetSize, RTy, Rets,
+                                                Context.Int8Ty, LLVM::kValSize);
+      endTmpValues();
+      Builder.createAggregateRet(CallRet);
+    }
+    return;
   }
 
   LLVM::Value Ret;
@@ -1862,7 +1894,7 @@ void FunctionCompiler::compileReturnIndirectCallOp(
 
     Builder.createCall(
         Context.getIntrinsic(
-            Builder, Executable::Intrinsics::kCallIndirect,
+            Builder, Executable::Intrinsics::kReturnCallIndirect,
             LLVM::Type::getFunctionType(Context.VoidTy,
                                         {Context.Int8PtrTy, Context.Int32Ty,
                                          Context.Int32Ty, Context.Int64Ty,

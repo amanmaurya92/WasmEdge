@@ -107,78 +107,87 @@ Expect<AST::InstrView::iterator> Executor::enterFunction(
     const AST::InstrView::iterator RetIt, bool IsTailCall, bool IsNativeEntry,
     const Runtime::Instance::ModuleInstance *CallerModInst) {
   // RetIt: the return position when the entered function returns.
+  const Runtime::Instance::FunctionInstance *CurFunc = &Func;
+  bool CurTailCall = IsTailCall;
+  bool CurNativeEntry = IsNativeEntry;
+  const Runtime::Instance::ModuleInstance *CurCallerMod = CallerModInst;
 
-  // Check whether interruption occurred.
-  if (unlikely(StopToken.exchange(0, std::memory_order_relaxed))) {
-    spdlog::error(ErrCode::Value::Interrupted);
-    return Unexpect(ErrCode::Value::Interrupted);
-  }
+  for (;;) {
+    const auto &CurFuncRef = *CurFunc;
 
-  // Bound the interpreter's heap stack, counting the frame and locals about to
-  // be pushed; a tail call reuses the frame.
-  if (!IsTailCall) {
-    uint64_t StackSizeLimit = Conf.getRuntimeConfigure().getMaxStackSize();
-    if (StackSizeLimit == 0) {
-      StackSizeLimit = RuntimeConfigure::DefaultInterpreterStackSize;
-    }
-    const uint64_t LocalBytes =
-        Func.isWasmFunction()
-            ? static_cast<uint64_t>(Func.getLocalNum()) * sizeof(ValVariant)
-            : UINT64_C(0);
-    const uint64_t StackSizeNeeded =
-        static_cast<uint64_t>(StackMgr.size()) * sizeof(ValVariant) +
-        static_cast<uint64_t>(StackMgr.getFramesSpan().size() + 1) *
-            sizeof(Runtime::StackManager::Frame) +
-        LocalBytes;
-    if (unlikely(StackSizeNeeded > StackSizeLimit)) {
-      spdlog::error(ErrCode::Value::CallStackExhausted);
-      return Unexpect(ErrCode::Value::CallStackExhausted);
-    }
-  }
-
-  // Get the function type for the parameter and return counts.
-  const auto &FuncType = Func.getFuncType();
-  const uint32_t ArgsN = static_cast<uint32_t>(FuncType.getParamTypes().size());
-  const uint32_t RetsN =
-      static_cast<uint32_t>(FuncType.getReturnTypes().size());
-
-  // For the exception handler, remove the inactive handlers caused by the
-  // branches.
-  const auto Instrs = Func.getInstrs();
-  if (likely(RetIt) && RetIt != Instrs.begin()) {
-    StackMgr.removeInactiveHandler(RetIt - 1);
-  }
-
-  if (Func.isHostFunction()) {
-    // Host function case: Push args and call function.
-    auto &HostFunc = Func.getHostFunc();
-
-    // Finalize the host module on its first host-function invocation, after
-    // which adding host instances to it is rejected.
-    if (const auto *HostModInst = Func.getModule()) {
-      HostModInst->finalizeInstantiation();
+    // Check whether interruption occurred.
+    if (unlikely(StopToken.exchange(0, std::memory_order_relaxed))) {
+      spdlog::error(ErrCode::Value::Interrupted);
+      return Unexpect(ErrCode::Value::Interrupted);
     }
 
-    // Generate CallingFrame from current frame.
-    // The module instance will be nullptr if current frame is a dummy frame.
-    // For this case, use the module instance of this host function.
-    const auto *ModInst = CallerModInst;
-    if (ModInst == nullptr) {
-      ModInst = StackMgr.getModule();
+    // Bound the interpreter's heap stack, counting the frame and locals about to
+    // be pushed; a tail call reuses the frame.
+    if (!CurTailCall) {
+      uint64_t StackSizeLimit = Conf.getRuntimeConfigure().getMaxStackSize();
+      if (StackSizeLimit == 0) {
+        StackSizeLimit = RuntimeConfigure::DefaultInterpreterStackSize;
+      }
+      const uint64_t LocalBytes =
+          CurFuncRef.isWasmFunction()
+              ? static_cast<uint64_t>(CurFuncRef.getLocalNum()) *
+                    sizeof(ValVariant)
+              : UINT64_C(0);
+      const uint64_t StackSizeNeeded =
+          static_cast<uint64_t>(StackMgr.size()) * sizeof(ValVariant) +
+          static_cast<uint64_t>(StackMgr.getFramesSpan().size() + 1) *
+              sizeof(Runtime::StackManager::Frame) +
+          LocalBytes;
+      if (unlikely(StackSizeNeeded > StackSizeLimit)) {
+        spdlog::error(ErrCode::Value::CallStackExhausted);
+        return Unexpect(ErrCode::Value::CallStackExhausted);
+      }
     }
-    if (ModInst == nullptr) {
-      ModInst = Func.getModule();
-    }
-    Runtime::CallingFrame CallFrame(this, ModInst);
 
-    // Push frame.
-    StackMgr.pushFrame(Func.getModule(), // Module instance
-                       RetIt,            // Return PC
-                       ArgsN,            // Only args, no locals in stack
-                       RetsN,            // Returns num
-                       IsTailCall,       // For tail-call
-                       IsNativeEntry     // For native entry
-    );
+    // Get the function type for the parameter and return counts.
+    const auto &FuncType = CurFuncRef.getFuncType();
+    const uint32_t ArgsN =
+        static_cast<uint32_t>(FuncType.getParamTypes().size());
+    const uint32_t RetsN =
+        static_cast<uint32_t>(FuncType.getReturnTypes().size());
+
+    // For the exception handler, remove the inactive handlers caused by the
+    // branches.
+    const auto Instrs = CurFuncRef.getInstrs();
+    if (likely(RetIt) && RetIt != Instrs.begin() && !CurTailCall) {
+      StackMgr.removeInactiveHandler(RetIt - 1);
+    }
+
+    if (CurFuncRef.isHostFunction()) {
+      // Host function case: Push args and call function.
+      auto &HostFunc = CurFuncRef.getHostFunc();
+
+      // Finalize the host module on its first host-function invocation, after
+      // which adding host instances to it is rejected.
+      if (const auto *HostModInst = CurFuncRef.getModule()) {
+        HostModInst->finalizeInstantiation();
+      }
+
+      // Generate CallingFrame from current frame.
+      // The module instance will be nullptr if current frame is a dummy frame.
+      // For this case, use the module instance of this host function.
+      const auto *ModInst = CurCallerMod;
+      if (ModInst == nullptr) {
+        ModInst = StackMgr.getModule();
+      }
+      if (ModInst == nullptr) {
+        ModInst = CurFuncRef.getModule();
+      }
+      Runtime::CallingFrame CallFrame(this, ModInst);
+
+      // Push frame.
+      StackMgr.pushFrame(CurFuncRef.getModule(), // Module instance
+                         RetIt,                  // Return PC
+                         ArgsN,                  // Only args, no locals in stack
+                         RetsN,                  // Returns num
+                         CurTailCall,            // For tail-call
+                         CurNativeEntry          // For native entry
+      );
 
     // Do the statistics if the statistics turned on.
     if (Stat) {
@@ -233,23 +242,23 @@ Expect<AST::InstrView::iterator> Executor::enterFunction(
     // its resume point, so step it forward one instruction for `runCallOp`.
     const AST::InstrView::iterator Continuation = StackMgr.popFrame();
     return IsTailCall ? Continuation + 1 : Continuation;
-  } else if (Func.isCompiledFunction()) {
+  } else if (CurFuncRef.isCompiledFunction()) {
     // Compiled function case: Execute the function and jump to the
     // continuation.
 
     // Push frame.
-    StackMgr.pushFrame(Func.getModule(), // Module instance
-                       RetIt,            // Return PC
-                       ArgsN,            // Only args, no locals in stack
-                       RetsN,            // Returns num
-                       IsTailCall,       // For tail-call
-                       IsNativeEntry     // For native entry
+    StackMgr.pushFrame(CurFuncRef.getModule(), // Module instance
+                       RetIt,                  // Return PC
+                       ArgsN,                  // Only args, no locals in stack
+                       RetsN,                  // Returns num
+                       CurTailCall,            // For tail-call
+                       CurNativeEntry          // For native entry
     );
 
     // Prepare arguments.
     Span<ValVariant> Args = StackMgr.getTopSpan(ArgsN);
     std::vector<ValVariant> Rets(RetsN);
-    SavedThreadLocal Saved(*this, StackMgr, Func);
+    SavedThreadLocal Saved(*this, StackMgr, CurFuncRef);
 
     ErrCode Err;
     try {
@@ -274,11 +283,11 @@ Expect<AST::InstrView::iterator> Executor::enterFunction(
         Err = ErrCode(static_cast<ErrCategory>(Code >> 24), Code);
       } else {
         auto &Wrapper = FuncType.getSymbol();
-        Wrapper(
-            &const_cast<Runtime::Instance::ModuleInstance *>(Func.getModule())
-                 ->ModCtx,
-            &ExecutionContext, Func.getSymbol().get(), Args.data(),
-            Rets.data());
+        Wrapper(&const_cast<Runtime::Instance::ModuleInstance *>(
+                     CurFuncRef.getModule())
+                     ->ModCtx,
+                &ExecutionContext, CurFuncRef.getSymbol().get(), Args.data(),
+                Rets.data());
       }
     } catch (const ErrCode &E) {
       Err = E;
@@ -317,6 +326,25 @@ Expect<AST::InstrView::iterator> Executor::enterFunction(
       return ResumePC + 1;
     }
 
+    if (unlikely(PendingTailCall.FuncInst != nullptr)) {
+      const auto *NextFunc = PendingTailCall.FuncInst;
+      PendingTailCall.FuncInst = nullptr;
+      if (!CurTailCall) {
+        for (uint32_t I = 0; I < RetsN; ++I) {
+          StackMgr.push(ValVariant{});
+        }
+        StackMgr.popFrame();
+        StackMgr.eraseValueStack(RetsN, 0);
+      }
+      for (auto &Arg : PendingTailCall.Args) {
+        StackMgr.push(std::move(Arg));
+      }
+      PendingTailCall.Args.clear();
+      CurFunc = NextFunc;
+      CurCallerMod = nullptr;
+      continue;
+    }
+
     // Push returns back to the stack.
     for (uint32_t I = 0; I < Rets.size(); ++I) {
       StackMgr.push(Rets[I]);
@@ -330,11 +358,12 @@ Expect<AST::InstrView::iterator> Executor::enterFunction(
     // WASM interpreter case: Jump to the start of the function body.
 
     // Push local variables into the stack.
-    for (auto &Def : Func.getLocals()) {
+    for (auto &Def : CurFuncRef.getLocals()) {
       if (Def.second.isRefType()) {
         // Type the null refs with the bottom heap type of their hierarchy,
         // which is the type an invocation reports for a null result.
-        const auto BotTypeCode = toBottomType(Func.getModule(), Def.second);
+        const auto BotTypeCode =
+            toBottomType(CurFuncRef.getModule(), Def.second);
         RefVariant InitVal(ValType(TypeCode::RefNull, BotTypeCode));
         for (uint32_t I = 0; I < Def.first; I++) {
           StackMgr.push(InitVal);
@@ -349,17 +378,18 @@ Expect<AST::InstrView::iterator> Executor::enterFunction(
     // Push frame.
     // The PC must -1 here because in the interpreter mode execution, the PC
     // will increase after the callee returns.
-    StackMgr.pushFrame(Func.getModule(),           // Module instance
-                       RetIt - 1,                  // Return PC
-                       ArgsN + Func.getLocalNum(), // Arguments num + local num
-                       RetsN,                      // Returns num
-                       IsTailCall,                 // For tail-call
-                       IsNativeEntry               // For native entry
+    StackMgr.pushFrame(CurFuncRef.getModule(),           // Module instance
+                       RetIt - 1,                        // Return PC
+                       ArgsN + CurFuncRef.getLocalNum(), // Arguments + locals
+                       RetsN,                            // Returns num
+                       CurTailCall,                      // For tail-call
+                       CurNativeEntry                    // For native entry
     );
 
     // For the WASM interpreter case, the continuation will be the start of the
     // function body.
     return Instrs.begin();
+  }
   }
 }
 

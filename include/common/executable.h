@@ -78,6 +78,9 @@ public:
     kThrow,
     kThrowRef,
     kCatchPop,
+    kReturnCall,
+    kReturnCallIndirect,
+    kReturnCallRef,
     kIntrinsicMax,
   };
   using IntrinsicsTable = void * [uint32_t(Intrinsics::kIntrinsicMax)];

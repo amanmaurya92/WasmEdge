@@ -13,6 +13,7 @@ thread_local Executor *Executor::This = nullptr;
 thread_local Runtime::StackManager *Executor::CurrentStack = nullptr;
 thread_local Executor::ExecutorContext Executor::ExecutionContext;
 thread_local Executor::PendingExnStruct Executor::PendingExn;
+thread_local Executor::PendingTailCallStruct Executor::PendingTailCall;
 thread_local std::array<StackTraceEntry, 256> Executor::StackTrace;
 thread_local size_t Executor::StackTraceSize = 0;
 
@@ -36,6 +37,28 @@ Expect<void> callFromCompiled(Runtime::StackManager &StackMgr,
   }
   return {};
 }
+
+struct TailCallScope {
+  bool &Active;
+  const Runtime::Instance::FunctionInstance *&FuncInst;
+  std::vector<ValVariant> &Args;
+  bool SavedActive;
+  bool ClearOnExit;
+  TailCallScope(bool &A, const Runtime::Instance::FunctionInstance *&F,
+                std::vector<ValVariant> &ArgsRef, bool NewActive,
+                bool Clear) noexcept
+      : Active(A), FuncInst(F), Args(ArgsRef), SavedActive(A),
+        ClearOnExit(Clear) {
+    Active = NewActive;
+  }
+  ~TailCallScope() noexcept {
+    Active = SavedActive;
+    if (ClearOnExit) {
+      FuncInst = nullptr;
+      Args.clear();
+    }
+  }
+};
 
 } // namespace
 
@@ -127,6 +150,9 @@ const Executable::IntrinsicsTable Executor::Intrinsics = {
     ENTRY(kThrow, proxyThrow),
     ENTRY(kThrowRef, proxyThrowRef),
     ENTRY(kCatchPop, proxyCatchPop),
+    ENTRY(kReturnCall, proxyReturnCall),
+    ENTRY(kReturnCallIndirect, proxyReturnCallIndirect),
+    ENTRY(kReturnCallRef, proxyReturnCallRef),
 #undef ENTRY
 };
 
@@ -144,6 +170,8 @@ Executor::proxyCall(Runtime::StackManager &StackMgr,
                     const Runtime::Instance::ModuleInstance *ModInst,
                     const uint32_t FuncIdx, const ValVariant *Args,
                     ValVariant *Rets) noexcept {
+  TailCallScope Scope(PendingTailCall.Active, PendingTailCall.FuncInst,
+                      PendingTailCall.Args, false, false);
   const auto *FuncInst = getFuncInstByIdx(ModInst, FuncIdx);
   assuming(FuncInst);
   EXPECTED_TRY(checkLazyCompilation(FuncInst));
@@ -170,6 +198,8 @@ Executor::proxyCallIndirect(Runtime::StackManager &StackMgr,
                             const uint32_t TableIdx, const uint32_t FuncTypeIdx,
                             const uint64_t FuncIdx, const ValVariant *Args,
                             ValVariant *Rets) noexcept {
+  TailCallScope Scope(PendingTailCall.Active, PendingTailCall.FuncInst,
+                      PendingTailCall.Args, false, false);
   const auto *TabInst = getTabInstByIdx(ModInst, TableIdx);
   assuming(TabInst);
 
@@ -216,6 +246,8 @@ Executor::proxyCallRef(Runtime::StackManager &StackMgr,
                        const Runtime::Instance::ModuleInstance *ModInst,
                        const RefVariant Ref, const ValVariant *Args,
                        ValVariant *Rets) noexcept {
+  TailCallScope Scope(PendingTailCall.Active, PendingTailCall.FuncInst,
+                      PendingTailCall.Args, false, false);
   const auto *FuncInst = retrieveFuncRef(Ref);
   if (unlikely(!FuncInst)) {
     return Unexpect(ErrCode::Value::AccessNullFunc);
@@ -231,6 +263,124 @@ Executor::proxyCallRef(Runtime::StackManager &StackMgr,
     StackMgr.push(Args[I]);
   }
 
+  auto Instrs = FuncInst->getInstrs();
+  auto Res =
+      enterFunction(StackMgr, *FuncInst, Instrs.end(), false, true, ModInst)
+          .and_then([&](AST::InstrView::iterator StartIt) {
+            return execute(StackMgr, StartIt, Instrs.end());
+          });
+  return callFromCompiled(StackMgr, *FuncInst, Rets, std::move(Res));
+}
+
+Expect<void>
+Executor::proxyReturnCall(Runtime::StackManager &StackMgr,
+                          const Runtime::Instance::ModuleInstance *ModInst,
+                          const uint32_t FuncIdx, const ValVariant *Args,
+                          ValVariant *Rets) noexcept {
+  const auto *FuncInst = getFuncInstByIdx(ModInst, FuncIdx);
+  assuming(FuncInst);
+  EXPECTED_TRY(checkLazyCompilation(FuncInst));
+  const uint32_t ParamsSize =
+      static_cast<uint32_t>(FuncInst->getFuncType().getParamTypes().size());
+
+  if (PendingTailCall.Active) {
+    PendingTailCall.Args.assign(Args, Args + ParamsSize);
+    PendingTailCall.FuncInst = FuncInst;
+    return {};
+  }
+
+  TailCallScope Scope(PendingTailCall.Active, PendingTailCall.FuncInst,
+                      PendingTailCall.Args, true, true);
+  for (uint32_t I = 0; I < ParamsSize; ++I) {
+    StackMgr.push(Args[I]);
+  }
+  auto Instrs = FuncInst->getInstrs();
+  auto Res =
+      enterFunction(StackMgr, *FuncInst, Instrs.end(), false, true, ModInst)
+          .and_then([&](AST::InstrView::iterator StartIt) {
+            return execute(StackMgr, StartIt, Instrs.end());
+          });
+  return callFromCompiled(StackMgr, *FuncInst, Rets, std::move(Res));
+}
+
+Expect<void> Executor::proxyReturnCallIndirect(
+    Runtime::StackManager &StackMgr,
+    const Runtime::Instance::ModuleInstance *ModInst, const uint32_t TableIdx,
+    const uint32_t FuncTypeIdx, const uint64_t FuncIdx, const ValVariant *Args,
+    ValVariant *Rets) noexcept {
+  const auto *TabInst = getTabInstByIdx(ModInst, TableIdx);
+  assuming(TabInst);
+
+  if (unlikely(FuncIdx >= TabInst->getSize())) {
+    return Unexpect(ErrCode::Value::UndefinedElement);
+  }
+
+  auto Ref = TabInst->getRefAddr(FuncIdx);
+  assuming(Ref);
+  if (unlikely(Ref->isNull())) {
+    return Unexpect(ErrCode::Value::UninitializedElement);
+  }
+
+  assuming(ModInst);
+  const auto *FuncInst = retrieveFuncRef(*Ref);
+  assuming(FuncInst);
+
+  EXPECTED_TRY(checkLazyCompilation(FuncInst));
+
+  if (!Runtime::Matcher::matchRef(ModInst, ValType(TypeCode::Ref, FuncTypeIdx),
+                                  *Ref)) {
+    return Unexpect(ErrCode::Value::IndirectCallTypeMismatch);
+  }
+
+  const uint32_t ParamsSize =
+      static_cast<uint32_t>(FuncInst->getFuncType().getParamTypes().size());
+
+  if (PendingTailCall.Active) {
+    PendingTailCall.Args.assign(Args, Args + ParamsSize);
+    PendingTailCall.FuncInst = FuncInst;
+    return {};
+  }
+
+  TailCallScope Scope(PendingTailCall.Active, PendingTailCall.FuncInst,
+                      PendingTailCall.Args, true, true);
+  for (uint32_t I = 0; I < ParamsSize; ++I) {
+    StackMgr.push(Args[I]);
+  }
+  auto Instrs = FuncInst->getInstrs();
+  auto Res =
+      enterFunction(StackMgr, *FuncInst, Instrs.end(), false, true, ModInst)
+          .and_then([&](AST::InstrView::iterator StartIt) {
+            return execute(StackMgr, StartIt, Instrs.end());
+          });
+  return callFromCompiled(StackMgr, *FuncInst, Rets, std::move(Res));
+}
+
+Expect<void>
+Executor::proxyReturnCallRef(Runtime::StackManager &StackMgr,
+                             const Runtime::Instance::ModuleInstance *ModInst,
+                             const RefVariant Ref, const ValVariant *Args,
+                             ValVariant *Rets) noexcept {
+  const auto *FuncInst = retrieveFuncRef(Ref);
+  if (unlikely(!FuncInst)) {
+    return Unexpect(ErrCode::Value::AccessNullFunc);
+  }
+
+  EXPECTED_TRY(checkLazyCompilation(FuncInst));
+
+  const uint32_t ParamsSize =
+      static_cast<uint32_t>(FuncInst->getFuncType().getParamTypes().size());
+
+  if (PendingTailCall.Active) {
+    PendingTailCall.Args.assign(Args, Args + ParamsSize);
+    PendingTailCall.FuncInst = FuncInst;
+    return {};
+  }
+
+  TailCallScope Scope(PendingTailCall.Active, PendingTailCall.FuncInst,
+                      PendingTailCall.Args, true, true);
+  for (uint32_t I = 0; I < ParamsSize; ++I) {
+    StackMgr.push(Args[I]);
+  }
   auto Instrs = FuncInst->getInstrs();
   auto Res =
       enterFunction(StackMgr, *FuncInst, Instrs.end(), false, true, ModInst)

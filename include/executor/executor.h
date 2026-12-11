@@ -909,6 +909,22 @@ public:
                             const Runtime::Instance::ModuleInstance *ModInst,
                             const RefVariant Ref, const ValVariant *Args,
                             ValVariant *Rets) noexcept;
+  Expect<void>
+  proxyReturnCall(Runtime::StackManager &StackMgr,
+                  const Runtime::Instance::ModuleInstance *ModInst,
+                  const uint32_t FuncIdx, const ValVariant *Args,
+                  ValVariant *Rets) noexcept;
+  Expect<void>
+  proxyReturnCallIndirect(Runtime::StackManager &StackMgr,
+                          const Runtime::Instance::ModuleInstance *ModInst,
+                          const uint32_t TableIdx, const uint32_t FuncTypeIdx,
+                          const uint64_t FuncIdx, const ValVariant *Args,
+                          ValVariant *Rets) noexcept;
+  Expect<void>
+  proxyReturnCallRef(Runtime::StackManager &StackMgr,
+                     const Runtime::Instance::ModuleInstance *ModInst,
+                     const RefVariant Ref, const ValVariant *Args,
+                     ValVariant *Rets) noexcept;
   Expect<RefVariant>
   proxyRefFunc(Runtime::StackManager &StackMgr,
                const Runtime::Instance::ModuleInstance *ModInst,
@@ -1141,6 +1157,13 @@ private:
     std::vector<ValVariant> Payload;
   };
 
+  /// Pending tail call from a compiled frame to an interpreted callee.
+  struct PendingTailCallStruct {
+    const Runtime::Instance::FunctionInstance *FuncInst = nullptr;
+    std::vector<ValVariant> Args;
+    bool Active = false;
+  };
+
   /// Pointer to current object.
   static thread_local Executor *This;
   /// Stack passed into compiled functions
@@ -1149,6 +1172,8 @@ private:
   static thread_local ExecutorContext ExecutionContext;
   /// Pending exception for compiled functions
   static thread_local PendingExnStruct PendingExn;
+  /// Pending tail call for compiled functions
+  static thread_local PendingTailCallStruct PendingTailCall;
   /// Record stack trace on error
   static thread_local std::array<StackTraceEntry, 256> StackTrace;
   static thread_local size_t StackTraceSize;
